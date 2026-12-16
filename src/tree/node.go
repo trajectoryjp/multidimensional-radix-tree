@@ -1,5 +1,7 @@
 package tree
 
+import "math"
+
 type Node struct {
 	zoomSetLevel ZoomSetLevel
 	next         []*Node
@@ -64,11 +66,14 @@ func (nd *Node) append(key *KeyInfo, value interface{}) {
 	}
 }
 
-func (nd *Node) searchKey(key *KeyInfo, chop bool, nodeKeys Indexs) Records {
+// chop：値があれば（nilでなければ）探索を打ち切る。発見した値を返す。
+// pileup：pileup=falseでindexsの親の値は返さない。indexsの子は探索しない。
+func (nd *Node) searchKey(key *KeyInfo, chop, pileup bool, nodeKeys Indexs) Records { // #8636
 
 	if nd.value != nil {
 
 		record := &Record{
+			zoom:   nd.zoomSetLevel, // ＃8633
 			indexs: nodeKeys,
 			value:  nd.value,
 		}
@@ -77,51 +82,240 @@ func (nd *Node) searchKey(key *KeyInfo, chop bool, nodeKeys Indexs) Records {
 			return Records{record}
 
 		} else {
-			r := nd.searchPrefixToChild(key, chop, nodeKeys)
-			return append(r, record)
+			r := nd.searchPrefixToChild(key, chop, pileup, nodeKeys)
+
+			//#8637
+			if pileup {
+				return append(r, record)
+
+			} else {
+				if key.ZoomSetLevel == nd.zoomSetLevel {
+					// 指定されたindexsと一致するnd
+					return Records{record}
+
+				} else {
+					return r
+				}
+			}
 		}
 
 	} else {
-		return nd.searchPrefixToChild(key, chop, nodeKeys)
+		return nd.searchPrefixToChild(key, chop, pileup, nodeKeys)
 	}
 
 }
 
-func (nd *Node) searchPrefixToChild(key *KeyInfo, chop bool, nodeKeys Indexs) Records {
+func (nd *Node) searchPrefixToChild(key *KeyInfo, chop, pileup bool, nodeKeys Indexs) Records {
 
 	if key.ZoomSetLevel > nd.zoomSetLevel {
 		branchPath := key.BranchPath(nd.zoomSetLevel)
-		next := nd.next[branchPath]
-		if next == nil {
+		if len(nd.next) == 0 { //#8624
 			return nil
 
 		} else {
-			for dim := len(nodeKeys) - 1; dim >= 0; dim-- {
-				zd := key.zoomSetTable.GetZoomDiff(nd.zoomSetLevel, dim)
-				mask := 0b01<<(zd+1) - 1
-				bp := branchPath & mask
-				nodeKeys[dim] = nodeKeys[dim]<<zd | int64(bp)
+			next := nd.next[branchPath]
+			if next == nil {
+				return nil
+
+			} else {
+				/*
+					for dim := len(nodeKeys) - 1; dim >= 0; dim-- {
+						zd := key.zoomSetTable.GetZoomDiff(nd.zoomSetLevel, dim)
+						mask := 0b01<<(zd+1) - 1
+						bp := branchPath & mask
+						nodeKeys[dim] = nodeKeys[dim]<<zd | int64(bp)
+					}
+				*/
+				nodeKeys = nd.ConvertBranchToIndexs(branchPath, nodeKeys, key.zoomSetTable)
+				return next.searchKey(key, chop, pileup, nodeKeys)
 			}
-			return next.searchKey(key, chop, nodeKeys)
 		}
 
 	} else {
 		// keyとndは同じZoomSetLevel、もしくはndが大きい（子）のZoomSetLevel
-		records := make(Records, 0)
-		for branchPath, next := range nd.next {
-			if next != nil {
-				for dim := len(nodeKeys) - 1; dim >= 0; dim-- {
-					zd := key.zoomSetTable.GetZoomDiff(nd.zoomSetLevel, dim)
-					mask := 0b01<<(zd+1) - 1
-					bp := branchPath & mask
-					nodeKeys[dim] = nodeKeys[dim]<<zd | int64(bp)
+		if pileup {
+			records := make(Records, 0)
+			for branchPath, next := range nd.next {
+				if next != nil {
+					/*
+						for dim := len(nodeKeys) - 1; dim >= 0; dim-- {
+							zd := key.zoomSetTable.GetZoomDiff(nd.zoomSetLevel, dim)
+							mask := 0b01<<(zd+1) - 1
+							bp := branchPath & mask
+							nodeKeys[dim] = nodeKeys[dim]<<zd | int64(bp)
+						}
+					*/
+					nodeKeys = nd.ConvertBranchToIndexs(branchPath, nodeKeys, key.zoomSetTable)
+					if r := next.searchKey(key, chop, true, nodeKeys); len(r) > 0 {
+						records = append(records, r...)
+					}
 				}
-				if r := next.searchKey(key, chop, nodeKeys); len(r) > 0 {
-					records = append(records, r...)
+
+			}
+			return records
+
+		} else {
+			// pileup=falseでは指定されたzoomレベルよりも深くまでは探索しない
+			// (指定したindexsの値のみを得ることを目的としているため)
+			return nil
+		}
+	}
+}
+
+// keyのnodeまで下りながら親の値をparentModeに従って集め、keyのnodeではchildModeに従って値を集める
+func (nd *Node) getValuesEx(key *KeyInfo, childMode ChildMode, parentMode ParentMode) Records {
+	records := make(Records, 0)
+	node := nd
+	nodeKeys := make(Indexs, key.dimension)
+
+	for node.zoomSetLevel < key.ZoomSetLevel {
+		if node.value != nil && parentMode != ParentNone {
+			record := &Record{
+				zoom:   node.zoomSetLevel,
+				indexs: nodeKeys,
+				value:  node.value,
+			}
+			if parentMode == ParentLargest {
+				// 上から下りているので最初に見つかった親がもっとも大きい
+				return Records{record}
+			}
+			records = append(records, record)
+		}
+
+		branchPath := key.BranchPath(node.zoomSetLevel)
+		if len(node.next) == 0 || node.next[branchPath] == nil {
+			// keyのnodeは存在しない
+			return records
+		}
+		nodeKeys = node.ConvertBranchToIndexs(branchPath, nodeKeys, key.zoomSetTable)
+		node = node.next[branchPath]
+	}
+
+	return append(records, node.getChildValues(nodeKeys, key.zoomSetTable, childMode)...)
+}
+
+// ndの値と子孫の値をchildModeに従って返す
+func (nd *Node) getChildValues(myIndexs Indexs, zoomSetTable ZoomSetTable, childMode ChildMode) Records {
+	switch childMode {
+	case ChildAll:
+		records, _ := nd.GetAll(myIndexs, zoomSetTable, math.MaxInt, nil)
+		return records
+
+	case ChildCover:
+		if nd.value == nil || nd.isCoveredByDescendants() {
+			return nd.getDescendantValues(myIndexs, zoomSetTable)
+		}
+	}
+
+	if nd.value == nil {
+		return Records{}
+	}
+	return Records{{
+		zoom:   nd.zoomSetLevel,
+		indexs: myIndexs,
+		value:  nd.value,
+	}}
+}
+
+// ndの値を含まない、すべての子孫の値を返す
+func (nd *Node) getDescendantValues(myIndexs Indexs, zoomSetTable ZoomSetTable) Records {
+	records := make(Records, 0)
+	for branchPath, next := range nd.next {
+		if next != nil {
+			childIndexs := nd.ConvertBranchToIndexs(branchPath, myIndexs, zoomSetTable)
+			r, _ := next.GetAll(childIndexs, zoomSetTable, math.MaxInt, nil)
+			records = append(records, r...)
+		}
+	}
+	return records
+}
+
+// ndの全域が子孫の値で隙間なく覆われているか（nd自身の値は含めない）
+// すべての分岐が「値を持つnode」か「全域が子孫の値で覆われているnode」であれば覆われている
+func (nd *Node) isCoveredByDescendants() bool {
+	if len(nd.next) == 0 {
+		return false
+	}
+	for _, next := range nd.next {
+		if next == nil {
+			return false
+		}
+		if next.value == nil && !next.isCoveredByDescendants() {
+			return false
+		}
+	}
+	return true
+}
+
+type Page []int
+
+func (nd *Node) GetAll(myIndexs Indexs, zoomSetTable ZoomSetTable, reamainSize int, startPage Page) (records Records, nextPage Page) {
+
+	records = make(Records, 0)
+	if nd.value != nil && len(startPage) == 0 {
+
+		record := &Record{
+			zoom:   nd.zoomSetLevel, // ＃8633
+			indexs: myIndexs,
+			value:  nd.value,
+		}
+		records = append(records, record)
+		reamainSize--
+
+		if reamainSize <= 0 { // 負の場合は想定外
+			// 打ち切り
+			return records, Page{0}
+		}
+	}
+
+	startBranchNum := 0
+	if len(startPage) > 0 {
+		startBranchNum = startPage[0]
+
+		if len(startPage) == 1 {
+			startPage = nil
+		} else {
+			startPage = startPage[1:]
+		}
+	}
+
+	for branchPath := startBranchNum; branchPath < len(nd.next); branchPath++ {
+		//for branchPath, next := range nd.next {
+		next := nd.next[branchPath]
+		if next != nil {
+			childIndexs := nd.ConvertBranchToIndexs(branchPath, myIndexs, zoomSetTable)
+			if r, nextPage := next.GetAll(childIndexs, zoomSetTable, reamainSize, startPage); len(r) > 0 {
+				records = append(records, r...)
+				if reamainSize -= len(r); reamainSize <= 0 {
+					// 指定量に到達。打ち切り
+					return records, append(Page{branchPath}, nextPage...)
 				}
 			}
-
+			startPage = nil
 		}
-		return records
 	}
+
+	return records, nil
+}
+
+// myIndexsをbranchPathに対応する子のIndexsに変換する
+func (nd *Node) ConvertBranchToIndexs(branchPath int, myIndexs Indexs, zoomSetTable ZoomSetTable) (childIndexs Indexs) {
+	//return convertBranchPathToIndexs(myIndexs, zoomSetTable[nd.zoomSetLevel], branchPath)
+	if len(zoomSetTable) > 0 {
+		return convertBranchPathToIndexs(myIndexs, zoomSetTable.GetZoomDiff(nd.zoomSetLevel), branchPath)
+
+	} else {
+		return convertBranchPathToIndexs(myIndexs, zoomDiffSetUnit(len(myIndexs)), branchPath)
+	}
+	/*
+		childIndexs = make(Indexs, len(myIndexs))
+		for dim := len(myIndexs) - 1; dim >= 0; dim-- {
+			zd := zoomSetTable.GetZoomDiff(nd.zoomSetLevel, dim)
+			mask := 0b01<<(zd+1) - 1
+			bp := branchPath & mask
+			childIndexs[dim] = myIndexs[dim]<<zd | int64(bp)
+			branchPath = branchPath >> zd
+		}
+		return childIndexs
+	*/
 }
